@@ -9,6 +9,8 @@ const authRoutes = require('./routes/authRoutes');
 const categoryRoutes = require('./routes/categoryRoutes');
 const productRoutes = require('./routes/productRoutes');
 const orderRoutes = require('./routes/orderRoutes');
+const stockMovementRoutes = require('./routes/stockMovementRoutes');
+const userRoutes = require('./routes/userRoutes');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -30,11 +32,13 @@ app.get('/', (req, res) => {
   });
 });
 
-// Pendaftaran rute utama API sesuai SRS
+// Pendaftaran seluruh 6 rute utama API sesuai SRS
 app.use('/api/auth', authRoutes);
 app.use('/api/categories', categoryRoutes);
 app.use('/api/products', productRoutes);
 app.use('/api/orders', orderRoutes);
+app.use('/api/stock-movements', stockMovementRoutes);
+app.use('/api/users', userRoutes);
 
 // Middleware penanganan rute tidak ditemukan (404)
 app.use((req, res) => {
