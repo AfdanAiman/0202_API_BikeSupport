@@ -18,7 +18,6 @@ const VALID_STATUSES = [
   'Dibatalkan',
 ];
 
-// Status pesanan yang menandakan stok produk sudah dikurangi dari gudang
 const STOCK_DEDUCTED_STATUSES = ['Diproses', 'Dikirim', 'Selesai'];
 
 function removeLocalImage(imageUrl) {
@@ -104,7 +103,6 @@ const orderIncludeRelations = [
   },
 ];
 
-// GET /api/orders — REQ-ORD-01, REQ-ORD-02 (Admin), REQ-CUST-04 (Customer), REQ-DASH-01
 async function getAllOrders(req, res, next) {
   try {
     const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
@@ -112,7 +110,6 @@ async function getAllOrders(req, res, next) {
 
     const where = {};
 
-    // Isolasi data: Customer hanya boleh melihat riwayat pesanannya sendiri
     if (req.user.role === 'Customer') {
       where.user_id = req.user.id;
     }
@@ -155,7 +152,6 @@ async function getAllOrders(req, res, next) {
   }
 }
 
-// GET /api/orders/:id — Detail Pesanan (Admin & Pemilik Pesanan)
 async function getOrderById(req, res, next) {
   try {
     const order = await Order.findByPk(req.params.id, {
@@ -186,7 +182,6 @@ async function getOrderById(req, res, next) {
   }
 }
 
-// POST /api/orders — REQ-CUST-03 (Checkout Customer)
 async function createOrder(req, res, next) {
   const transaction = await sequelize.transaction();
   try {
@@ -221,7 +216,6 @@ async function createOrder(req, res, next) {
       });
     }
 
-    // Gabungkan item jika terdapat product_id yang sama dalam satu payload
     const mergedMap = new Map();
     for (const item of rawItems) {
       const productId = Number(item?.product_id);
@@ -319,7 +313,6 @@ async function createOrder(req, res, next) {
   }
 }
 
-// PUT /api/orders/:id — REQ-CUST-05 (Upload Bukti Transfer Customer) & REQ-ORD-03/04 (Verifikasi & Sinkronisasi Stok Admin)
 async function updateOrder(req, res, next) {
   const transaction = await sequelize.transaction();
   try {
@@ -344,7 +337,6 @@ async function updateOrder(req, res, next) {
 
     const oldProofUrl = order.payment_proof_url;
 
-    // Alur 1: Customer hanya diizinkan mengunggah bukti transfer pada pesanannya sendiri
     if (req.user.role === 'Customer') {
       if (order.user_id !== req.user.id) {
         await transaction.rollback();
@@ -394,7 +386,6 @@ async function updateOrder(req, res, next) {
       });
     }
 
-    // Alur 2: Admin memperbarui status, extra_attributes (JSON), atau alamat pengiriman
     const updatePayload = {};
     const oldStatus = order.status;
     let newStatus = oldStatus;
@@ -462,12 +453,10 @@ async function updateOrder(req, res, next) {
       updatePayload.payment_proof_url = `/uploads/${req.file.filename}`;
     }
 
-    // Sinkronisasi stok otomatis saat terjadi transisi status pesanan
     const wasDeducted = STOCK_DEDUCTED_STATUSES.includes(oldStatus);
     const willBeDeducted = STOCK_DEDUCTED_STATUSES.includes(newStatus);
 
     if (!wasDeducted && willBeDeducted) {
-      // Potong stok produk & catat mutasi KELUAR
       for (const item of order.items) {
         const product = await Product.findByPk(item.product_id, {
           transaction,
@@ -512,7 +501,6 @@ async function updateOrder(req, res, next) {
         );
       }
     } else if (wasDeducted && !willBeDeducted) {
-      // Kembalikan stok produk & catat mutasi MASUK saat pesanan dibatalkan setelah sempat diproses
       for (const item of order.items) {
         const product = await Product.findByPk(item.product_id, {
           transaction,
@@ -568,7 +556,47 @@ async function updateOrder(req, res, next) {
   }
 }
 
-// DELETE /api/orders/:id — REQ-ORD-05 (Hanya pesanan berstatus Dibatalkan yang boleh dihapus)
+async function cancelOrder(req, res, next) {
+  try {
+    const order = await Order.findByPk(req.params.id);
+
+    if (!order) {
+      return res.status(404).json({
+        success: false,
+        message: 'Pesanan tidak ditemukan.',
+      });
+    }
+
+    if (order.user_id !== req.user.id) {
+      return res.status(403).json({
+        success: false,
+        message: 'Anda tidak memiliki izin untuk membatalkan pesanan milik pengguna lain.',
+      });
+    }
+
+    if (order.status !== 'Menunggu Konfirmasi') {
+      return res.status(400).json({
+        success: false,
+        message: 'Pesanan hanya dapat dibatalkan selama berstatus Menunggu Konfirmasi.',
+      });
+    }
+
+    await order.update({ status: 'Dibatalkan' });
+
+    const cancelledOrder = await Order.findByPk(order.id, {
+      include: orderIncludeRelations,
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: 'Pesanan berhasil dibatalkan.',
+      data: cancelledOrder,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
 async function deleteOrder(req, res, next) {
   try {
     const order = await Order.findByPk(req.params.id);
@@ -608,5 +636,6 @@ module.exports = {
   getOrderById,
   createOrder,
   updateOrder,
+  cancelOrder,
   deleteOrder,
 };
