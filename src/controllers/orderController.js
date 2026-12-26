@@ -13,12 +13,18 @@ const {
 const VALID_STATUSES = [
   'Menunggu Konfirmasi',
   'Diproses',
-  'Dikirim',
   'Selesai',
   'Dibatalkan',
 ];
 
-const STOCK_DEDUCTED_STATUSES = ['Diproses', 'Dikirim', 'Selesai'];
+const STOCK_DEDUCTED_STATUSES = ['Diproses', 'Selesai'];
+
+const ALLOWED_TRANSITIONS = {
+  'Menunggu Konfirmasi': ['Diproses', 'Dibatalkan'],
+  Diproses: ['Selesai', 'Dibatalkan'],
+  Selesai: [],
+  Dibatalkan: [],
+};
 
 function removeLocalImage(imageUrl) {
   if (!imageUrl || typeof imageUrl !== 'string' || !imageUrl.startsWith('/uploads/')) {
@@ -110,10 +116,6 @@ async function getAllOrders(req, res, next) {
 
     const where = {};
 
-    if (req.user.role === 'Customer') {
-      where.user_id = req.user.id;
-    }
-
     if (status && VALID_STATUSES.includes(status)) {
       where.status = status;
     }
@@ -145,6 +147,34 @@ async function getAllOrders(req, res, next) {
     return res.status(200).json({
       success: true,
       message: 'Daftar pesanan berhasil dimuat.',
+      data: orders,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function getMyOrders(req, res, next) {
+  try {
+    const status = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+    const where = { user_id: req.user.id };
+
+    if (status && VALID_STATUSES.includes(status)) {
+      where.status = status;
+    }
+
+    const orders = await Order.findAll({
+      where,
+      include: orderIncludeRelations,
+      order: [
+        ['created_at', 'DESC'],
+        ['id', 'DESC'],
+      ],
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: 'Riwayat pesanan berhasil dimuat.',
       data: orders,
     });
   } catch (error) {
@@ -313,7 +343,76 @@ async function createOrder(req, res, next) {
   }
 }
 
-async function updateOrder(req, res, next) {
+async function uploadPaymentProof(req, res, next) {
+  const transaction = await sequelize.transaction();
+  try {
+    const order = await Order.findByPk(req.params.id, { transaction });
+
+    if (!order) {
+      await transaction.rollback();
+      cleanupUploadedFile(req.file);
+      return res.status(404).json({
+        success: false,
+        message: 'Pesanan tidak ditemukan.',
+      });
+    }
+
+    if (order.user_id !== req.user.id) {
+      await transaction.rollback();
+      cleanupUploadedFile(req.file);
+      return res.status(403).json({
+        success: false,
+        message: 'Anda tidak memiliki izin untuk mengubah pesanan milik pengguna lain.',
+      });
+    }
+
+    if (order.status !== 'Menunggu Konfirmasi') {
+      await transaction.rollback();
+      cleanupUploadedFile(req.file);
+      return res.status(400).json({
+        success: false,
+        message: 'Bukti transfer hanya dapat diunggah saat pesanan berstatus Menunggu Konfirmasi.',
+      });
+    }
+
+    if (!req.file) {
+      await transaction.rollback();
+      return res.status(400).json({
+        success: false,
+        message: 'Berkas foto bukti transfer (payment_proof) wajib diunggah.',
+      });
+    }
+
+    const oldProofUrl = order.payment_proof_url;
+
+    await order.update(
+      { payment_proof_url: `/uploads/${req.file.filename}` },
+      { transaction }
+    );
+
+    await transaction.commit();
+
+    if (oldProofUrl) {
+      removeLocalImage(oldProofUrl);
+    }
+
+    const updatedOrder = await Order.findByPk(order.id, {
+      include: orderIncludeRelations,
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: 'Bukti transfer berhasil diunggah.',
+      data: updatedOrder,
+    });
+  } catch (error) {
+    await transaction.rollback();
+    cleanupUploadedFile(req.file);
+    next(error);
+  }
+}
+
+async function updateOrderStatus(req, res, next) {
   const transaction = await sequelize.transaction();
   try {
     const order = await Order.findByPk(req.params.id, {
@@ -328,61 +427,9 @@ async function updateOrder(req, res, next) {
 
     if (!order) {
       await transaction.rollback();
-      cleanupUploadedFile(req.file);
       return res.status(404).json({
         success: false,
         message: 'Pesanan tidak ditemukan.',
-      });
-    }
-
-    const oldProofUrl = order.payment_proof_url;
-
-    if (req.user.role === 'Customer') {
-      if (order.user_id !== req.user.id) {
-        await transaction.rollback();
-        cleanupUploadedFile(req.file);
-        return res.status(403).json({
-          success: false,
-          message: 'Anda tidak memiliki izin untuk mengubah pesanan milik pengguna lain.',
-        });
-      }
-
-      if (order.status !== 'Menunggu Konfirmasi') {
-        await transaction.rollback();
-        cleanupUploadedFile(req.file);
-        return res.status(400).json({
-          success: false,
-          message: 'Bukti transfer hanya dapat diunggah saat pesanan berstatus Menunggu Konfirmasi.',
-        });
-      }
-
-      if (!req.file) {
-        await transaction.rollback();
-        return res.status(400).json({
-          success: false,
-          message: 'Berkas foto bukti transfer (payment_proof) wajib diunggah.',
-        });
-      }
-
-      await order.update(
-        { payment_proof_url: `/uploads/${req.file.filename}` },
-        { transaction }
-      );
-
-      await transaction.commit();
-
-      if (oldProofUrl) {
-        removeLocalImage(oldProofUrl);
-      }
-
-      const updatedCustomerOrder = await Order.findByPk(order.id, {
-        include: orderIncludeRelations,
-      });
-
-      return res.status(200).json({
-        success: true,
-        message: 'Bukti transfer berhasil diunggah.',
-        data: updatedCustomerOrder,
       });
     }
 
@@ -394,29 +441,21 @@ async function updateOrder(req, res, next) {
       const requestedStatus = String(req.body.status).trim();
       if (!VALID_STATUSES.includes(requestedStatus)) {
         await transaction.rollback();
-        cleanupUploadedFile(req.file);
         return res.status(400).json({
           success: false,
           message: `Status tidak valid. Pilihan yang diperbolehkan: ${VALID_STATUSES.join(', ')}.`,
         });
       }
 
-      if (oldStatus === 'Selesai' && requestedStatus !== 'Selesai') {
-        await transaction.rollback();
-        cleanupUploadedFile(req.file);
-        return res.status(400).json({
-          success: false,
-          message: 'Pesanan yang sudah Selesai tidak dapat diubah statusnya.',
-        });
-      }
-
-      if (oldStatus === 'Dibatalkan' && requestedStatus !== 'Dibatalkan') {
-        await transaction.rollback();
-        cleanupUploadedFile(req.file);
-        return res.status(400).json({
-          success: false,
-          message: 'Pesanan yang sudah Dibatalkan tidak dapat diaktifkan kembali.',
-        });
+      if (requestedStatus !== oldStatus) {
+        const allowedNext = ALLOWED_TRANSITIONS[oldStatus] || [];
+        if (!allowedNext.includes(requestedStatus)) {
+          await transaction.rollback();
+          return res.status(400).json({
+            success: false,
+            message: `Transisi status dari "${oldStatus}" ke "${requestedStatus}" tidak diperbolehkan.`,
+          });
+        }
       }
 
       newStatus = requestedStatus;
@@ -427,7 +466,6 @@ async function updateOrder(req, res, next) {
       const addr = String(req.body.shipping_address).trim();
       if (!addr) {
         await transaction.rollback();
-        cleanupUploadedFile(req.file);
         return res.status(400).json({
           success: false,
           message: 'Alamat pengiriman tidak boleh kosong.',
@@ -439,7 +477,6 @@ async function updateOrder(req, res, next) {
     const extraResult = parseExtraAttributes(req.body.extra_attributes);
     if (!extraResult.valid) {
       await transaction.rollback();
-      cleanupUploadedFile(req.file);
       return res.status(400).json({
         success: false,
         message: extraResult.message,
@@ -447,10 +484,6 @@ async function updateOrder(req, res, next) {
     }
     if (extraResult.provided) {
       updatePayload.extra_attributes = extraResult.value;
-    }
-
-    if (req.file) {
-      updatePayload.payment_proof_url = `/uploads/${req.file.filename}`;
     }
 
     const wasDeducted = STOCK_DEDUCTED_STATUSES.includes(oldStatus);
@@ -465,7 +498,6 @@ async function updateOrder(req, res, next) {
 
         if (!product) {
           await transaction.rollback();
-          cleanupUploadedFile(req.file);
           return res.status(404).json({
             success: false,
             message: `Produk dengan ID ${item.product_id} pada pesanan tidak ditemukan.`,
@@ -474,7 +506,6 @@ async function updateOrder(req, res, next) {
 
         if (product.stock < item.quantity) {
           await transaction.rollback();
-          cleanupUploadedFile(req.file);
           return res.status(400).json({
             success: false,
             message: `Stok produk "${product.name}" tidak mencukupi untuk memproses pesanan (tersedia: ${product.stock}, dibutuhkan: ${item.quantity}).`,
@@ -536,10 +567,6 @@ async function updateOrder(req, res, next) {
 
     await transaction.commit();
 
-    if (req.file && oldProofUrl) {
-      removeLocalImage(oldProofUrl);
-    }
-
     const updatedOrder = await Order.findByPk(order.id, {
       include: orderIncludeRelations,
     });
@@ -551,7 +578,6 @@ async function updateOrder(req, res, next) {
     });
   } catch (error) {
     await transaction.rollback();
-    cleanupUploadedFile(req.file);
     next(error);
   }
 }
@@ -633,9 +659,11 @@ async function deleteOrder(req, res, next) {
 
 module.exports = {
   getAllOrders,
+  getMyOrders,
   getOrderById,
   createOrder,
-  updateOrder,
+  uploadPaymentProof,
+  updateOrderStatus,
   cancelOrder,
   deleteOrder,
 };
